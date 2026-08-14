@@ -11,7 +11,21 @@ import { execSync } from "node:child_process";
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
+import { killProcessGroup } from "./process-tree.js";
+
+/** The result of spawning a Claude CLI subprocess. */
+export interface SpawnClaudeResult {
+  /** The spawned ChildProcess with piped stdin/stdout/stderr. */
+  proc: ChildProcess;
+  /**
+   * Path to this request's system prompt temp file, if one was written.
+   * The caller owns this file and must pass it to cleanupSystemPromptFile()
+   * once its request is done with the subprocess.
+   */
+  systemPromptFilePath?: string;
+}
 
 /**
  * Spawn a Claude CLI subprocess with all required flags for stream-json communication.
@@ -19,7 +33,7 @@ import type { ChildProcess } from "node:child_process";
  * @param modelId - The model ID to pass via --model flag
  * @param systemPrompt - Optional system prompt appended via --append-system-prompt
  * @param options - Optional cwd, AbortSignal, and effort level
- * @returns The spawned ChildProcess with piped stdin/stdout/stderr
+ * @returns The spawned ChildProcess plus the system prompt temp file path (if any)
  */
 export function spawnClaude(
   modelId: string,
@@ -32,7 +46,7 @@ export function spawnClaude(
     resumeSessionId?: string;
     newSessionId?: string;
   },
-): ChildProcess {
+): SpawnClaudeResult {
   const args = [
     "-p",
     "--input-format",
@@ -55,15 +69,20 @@ export function spawnClaude(
     args.push("--session-id", options.newSessionId);
   }
 
+  let systemPromptFilePath: string | undefined;
   if (systemPrompt) {
     // Write system prompt to a temp file to avoid ENAMETOOLONG on Windows.
     // Claude CLI's --append-system-prompt accepts a file path or literal text.
-    const tmpFile = join(
+    // Unique per call (pid + random id) so concurrent in-flight requests
+    // never overwrite each other's system prompt while their subprocess is
+    // still reading it.
+    systemPromptFilePath = join(
       tmpdir(),
-      `pi-claude-cli-sysprompt-${process.pid}.txt`,
+      `pi-claude-cli-sysprompt-${process.pid}-${randomUUID()}.txt`,
     );
-    writeFileSync(tmpFile, systemPrompt, "utf-8");
-    args.push("--append-system-prompt", tmpFile);
+    writeFileSync(systemPromptFilePath, systemPrompt, "utf-8");
+    pendingSystemPromptFiles.add(systemPromptFilePath);
+    args.push("--append-system-prompt", systemPromptFilePath);
   }
 
   if (options?.effort) {
@@ -77,21 +96,53 @@ export function spawnClaude(
   const proc = spawn("claude", args, {
     stdio: ["pipe", "pipe", "pipe"],
     cwd: options?.cwd ?? process.cwd(),
+    // Own process group on POSIX so killProcessGroup() can reach descendants
+    // (e.g. the MCP server the CLI spawns) with a single group signal.
+    // Windows has no such concept; taskkill /T walks the tree by parent pid
+    // regardless of this flag.
+    detached: process.platform !== "win32",
   });
 
-  return proc as ChildProcess;
+  return { proc: proc as ChildProcess, systemPromptFilePath };
 }
 
+/** System prompt temp files written by spawnClaude, tracked for process-exit fallback cleanup. */
+const pendingSystemPromptFiles = new Set<string>();
+
 /**
- * Clean up the temp system prompt file created by spawnClaude.
- * Safe to call multiple times or when no file exists.
+ * Remove one request's system prompt temp file.
+ *
+ * Called with the specific `filePath` returned to that request by
+ * spawnClaude, so only the file that request owns is ever deleted — a
+ * concurrently in-flight request's system prompt file is untouched. Called
+ * with no argument, it is a process-exit fallback that sweeps up any file
+ * left behind by a request that never reached its own cleanup (e.g. a
+ * crash).
+ *
+ * Safe to call multiple times, with an untracked path, or when no file
+ * exists.
+ *
+ * @param filePath - The system prompt file to remove; omit to sweep all
  */
-export function cleanupSystemPromptFile(): void {
-  try {
-    unlinkSync(join(tmpdir(), `pi-claude-cli-sysprompt-${process.pid}.txt`));
-  } catch {
-    // File doesn't exist or already deleted — ignore
+export function cleanupSystemPromptFile(filePath?: string): void {
+  if (filePath !== undefined) {
+    try {
+      unlinkSync(filePath);
+    } catch {
+      // File doesn't exist or already deleted — ignore
+    }
+    pendingSystemPromptFiles.delete(filePath);
+    return;
   }
+
+  for (const file of pendingSystemPromptFiles) {
+    try {
+      unlinkSync(file);
+    } catch {
+      // Already removed or never created — ignore
+    }
+  }
+  pendingSystemPromptFiles.clear();
 }
 
 /**
@@ -120,14 +171,20 @@ export function writeUserMessage(
 }
 
 /**
- * Force-kill a subprocess immediately via SIGKILL.
+ * Force-kill a subprocess and its process tree (e.g. an MCP server the
+ * Claude CLI spawned) immediately via SIGKILL.
  * No-ops if the process is already dead (killed or exited).
  * Cross-platform safe: Node.js treats SIGKILL as forceful termination on Windows.
+ * Cancels any pending cleanupProcess() grace-period timer for this process.
  *
  * @param proc - The subprocess to force-kill
  */
 export function forceKillProcess(proc: ChildProcess): void {
+  clearCleanupTimer(proc);
   if (proc.killed || proc.exitCode !== null) return;
+  if (proc.pid !== undefined) {
+    killProcessGroup(proc.pid, "SIGKILL");
+  }
   proc.kill("SIGKILL");
 }
 
@@ -156,21 +213,50 @@ export function killAllProcesses(): void {
   activeProcesses.clear();
 }
 
+/** Pending cleanupProcess() grace-period timers, keyed by process so a
+ * later, faster teardown path (abort, timeout, break-early, shutdown) can
+ * cancel a still-pending one instead of leaving it to fire redundantly. */
+const cleanupTimers = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
+
+function clearCleanupTimer(proc: ChildProcess): void {
+  const timer = cleanupTimers.get(proc);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    cleanupTimers.delete(proc);
+  }
+}
+
 /**
  * Force-kill the subprocess after a 500ms grace period.
  * The Claude CLI hangs after emitting the result message (known bug).
  * Brief grace period allows final stdout flushing before force-kill.
  *
+ * The timer is unref'd so it never holds the event loop open on its own,
+ * and is cancelled if forceKillProcess(proc) runs through any other path
+ * (abort, inactivity timeout, break-early, or process teardown) before it
+ * fires.
+ *
  * @param proc - The Claude subprocess to clean up
  */
 export function cleanupProcess(proc: ChildProcess): void {
-  setTimeout(() => {
+  clearCleanupTimer(proc);
+  const timer = setTimeout(() => {
+    cleanupTimers.delete(proc);
     forceKillProcess(proc);
   }, 500);
+  timer.unref();
+  cleanupTimers.set(proc, timer);
 }
 
+/** Maximum accumulated stderr size kept for error messages; a misbehaving or
+ * looping subprocess must not be able to grow this buffer unbounded. */
+const MAX_STDERR_LENGTH = 64 * 1024;
+const STDERR_TRUNCATION_MARKER = "…[stderr truncated]…";
+
 /**
- * Attach a data listener to stderr and accumulate output into a buffer.
+ * Attach a data listener to stderr and accumulate output into a buffer,
+ * bounded to MAX_STDERR_LENGTH (keeping the most recent output, since the
+ * final error is usually the most relevant part).
  *
  * @param proc - The Claude subprocess
  * @returns A function that returns the accumulated stderr string
@@ -179,6 +265,9 @@ export function captureStderr(proc: ChildProcess): () => string {
   let buffer = "";
   proc.stderr!.on("data", (data: Buffer) => {
     buffer += data.toString();
+    if (buffer.length > MAX_STDERR_LENGTH) {
+      buffer = STDERR_TRUNCATION_MARKER + buffer.slice(-MAX_STDERR_LENGTH);
+    }
   });
   return () => buffer;
 }

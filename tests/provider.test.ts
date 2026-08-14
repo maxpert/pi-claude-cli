@@ -27,7 +27,6 @@ vi.mock("node:child_process", () => ({
   execSync: vi.fn(() => Buffer.from("1.0.0")),
 }));
 
-// Mock @mariozechner/pi-ai
 const mockModels = [
   {
     id: "claude-sonnet-4-5-20250929",
@@ -63,63 +62,27 @@ const { MockAssistantMessageEventStream } = vi.hoisted(() => {
   return { MockAssistantMessageEventStream };
 });
 
-vi.mock("@mariozechner/pi-ai", () => ({
+// Mock for the migrated @earendil-works/pi-ai package that src/provider.ts
+// now imports. createAssistantMessageEventStream is the factory the real
+// package recommends (and src/provider.ts uses); AssistantMessageEventStream
+// is kept too since other modules under test still reference it as a type.
+vi.mock("@earendil-works/pi-ai", () => ({
   getModels: vi.fn(() => mockModels),
   AssistantMessageEventStream: MockAssistantMessageEventStream,
+  createAssistantMessageEventStream: vi.fn(
+    () => new MockAssistantMessageEventStream(),
+  ),
   calculateCost: vi.fn(),
 }));
 
 import spawn from "cross-spawn";
+import { existsSync, readFileSync } from "node:fs";
 import { streamViaCli } from "../src/provider";
+import { writeMcpConfig } from "../src/mcp-config";
 
-describe("provider registration (default export)", () => {
-  it("registers provider with ID pi-claude-cli", async () => {
-    const registerProvider = vi.fn();
-    const mockPi = { registerProvider, on: vi.fn() } as any;
-
-    // Dynamic import to get the default export
-    const mod = await import("../index");
-    mod.default(mockPi);
-
-    expect(registerProvider).toHaveBeenCalledTimes(1);
-    expect(registerProvider.mock.calls[0][0]).toBe("pi-claude-cli");
-  });
-
-  it("registers provider with correct config shape", async () => {
-    const registerProvider = vi.fn();
-    const mockPi = { registerProvider, on: vi.fn() } as any;
-
-    const mod = await import("../index");
-    mod.default(mockPi);
-
-    const config = registerProvider.mock.calls[0][1];
-    expect(config.baseUrl).toBe("pi-claude-cli");
-    expect(config.apiKey).toBe("unused");
-    expect(config.api).toBe("pi-claude-cli");
-    expect(config.models).toBeDefined();
-    expect(Array.isArray(config.models)).toBe(true);
-    expect(config.streamSimple).toBeDefined();
-    expect(typeof config.streamSimple).toBe("function");
-  });
-
-  it("derives models from getModels('anthropic') with correct fields", async () => {
-    const registerProvider = vi.fn();
-    const mockPi = { registerProvider, on: vi.fn() } as any;
-
-    const mod = await import("../index");
-    mod.default(mockPi);
-
-    const config = registerProvider.mock.calls[0][1];
-    expect(config.models.length).toBeGreaterThan(0);
-
-    const firstModel = config.models[0];
-    expect(firstModel.id).toBe("claude-sonnet-4-5-20250929");
-    expect(firstModel.name).toBe("Claude Sonnet 4.5");
-    expect(firstModel.contextWindow).toBe(200000);
-    expect(firstModel.maxTokens).toBe(8192);
-    expect(firstModel.cost).toBeDefined();
-  });
-});
+// Provider registration (the extension's default export) is covered in
+// tests/index.test.ts, including conformance to the real @earendil-works
+// ProviderConfig/ProviderModelConfig types. This file focuses on streamViaCli.
 
 describe("streamViaCli", () => {
   beforeEach(() => {
@@ -259,7 +222,7 @@ describe("streamViaCli", () => {
     expect(eventTypes).toContain("done");
   });
 
-  it("handles result error by pushing error event", async () => {
+  it("represents a result error as a valid AssistantMessageEvent error event", async () => {
     const model = mockModels[0] as any;
     const context = {
       messages: [{ role: "user", content: "Hello" }],
@@ -281,11 +244,16 @@ describe("streamViaCli", () => {
     await vi.advanceTimersByTimeAsync(100);
 
     const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-    const doneEvent = mockStream._events.find(
-      (e: any) => e.type === "done" && e.message,
-    );
-    expect(doneEvent).toBeDefined();
-    expect(doneEvent.message.content).toBeDefined();
+    // Per @earendil-works/pi-ai's AssistantMessageEvent contract, streams
+    // terminate with a dedicated "error" event carrying a valid AssistantMessage
+    // (stopReason "error"|"aborted" + errorMessage) — not a "done" event
+    // disguising the failure as a normal stop.
+    const errorEvent = mockStream._events.find((e: any) => e.type === "error");
+    expect(errorEvent).toBeDefined();
+    expect(["error", "aborted"]).toContain(errorEvent.reason);
+    expect(errorEvent.error).toBeDefined();
+    expect(["error", "aborted"]).toContain(errorEvent.error.stopReason);
+    expect(errorEvent.error.errorMessage).toContain("Rate limit exceeded");
     expect(mockStream.end).toHaveBeenCalled();
   });
 
@@ -1108,7 +1076,7 @@ describe("streamViaCli", () => {
   });
 
   describe("subprocess error handling", () => {
-    it("pushes done event when subprocess emits error (e.g. spawn failure)", async () => {
+    it("represents a subprocess spawn failure as a valid error event", async () => {
       const model = mockModels[0] as any;
       const context = {
         messages: [{ role: "user", content: "Hello" }],
@@ -1125,15 +1093,16 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(100);
 
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent).toBeDefined();
-      expect(doneEvent.message.content).toBeDefined();
+      expect(errorEvent).toBeDefined();
+      expect(["error", "aborted"]).toContain(errorEvent.error.stopReason);
+      expect(errorEvent.error.errorMessage).toContain("spawn ENOENT");
       expect(mockStream.end).toHaveBeenCalled();
     });
 
-    it("pushes error event when subprocess crashes with non-zero exit code", async () => {
+    it("represents a non-zero subprocess exit as a valid error event", async () => {
       const model = mockModels[0] as any;
       const context = {
         messages: [{ role: "user", content: "Hello" }],
@@ -1150,15 +1119,16 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(100);
 
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent).toBeDefined();
-      expect(doneEvent.message.content).toBeDefined();
+      expect(errorEvent).toBeDefined();
+      expect(["error", "aborted"]).toContain(errorEvent.error.stopReason);
+      expect(errorEvent.error.errorMessage).toContain("code 1");
       expect(mockStream.end).toHaveBeenCalled();
     });
 
-    it("includes stderr in error event on crash", async () => {
+    it("includes stderr in the error event's errorMessage on crash", async () => {
       const model = mockModels[0] as any;
       const context = {
         messages: [{ role: "user", content: "Hello" }],
@@ -1176,11 +1146,11 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(100);
 
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent).toBeDefined();
-      expect(doneEvent.message.content).toBeDefined();
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.error.errorMessage).toContain("segfault in libfoo.so");
     });
 
     it("does not push error on normal close (code 0)", async () => {
@@ -1307,11 +1277,11 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(180_000);
 
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent).toBeDefined();
-      expect(doneEvent.message.content).toBeDefined();
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.error.errorMessage).toContain("timed out");
       expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
 
       // Clean up - end stdout so readline closes
@@ -1349,19 +1319,19 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(170_000);
 
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent).toBeUndefined();
+      expect(errorEvent).toBeUndefined();
 
       // Advance 10 more seconds (180s since last line) -- NOW should timeout
       await vi.advanceTimersByTimeAsync(10_000);
 
-      const doneEvent2 = mockStream._events.find(
-        (e: any) => e.type === "done" && e.message,
+      const errorEvent2 = mockStream._events.find(
+        (e: any) => e.type === "error",
       );
-      expect(doneEvent2).toBeDefined();
-      expect(doneEvent2.message.content).toBeDefined();
+      expect(errorEvent2).toBeDefined();
+      expect(errorEvent2.error.errorMessage).toContain("timed out");
 
       // Clean up
       proc.stdout.end();
@@ -1460,6 +1430,43 @@ describe("streamViaCli", () => {
       // Clean up
       proc.stdout.end();
       await vi.advanceTimersByTimeAsync(100);
+    });
+  });
+
+  describe("cancellation produces a valid aborted error event", () => {
+    it("ends the stream with an error event whose reason is 'aborted' after abort kills the subprocess", async () => {
+      const model = mockModels[0] as any;
+      const context = {
+        messages: [{ role: "user", content: "Hello" }],
+      };
+      const controller = new AbortController();
+
+      streamViaCli(model, context, { signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Simulate the OS reporting the SIGKILL termination, then EOF on stdout
+      // (both of which a real killed subprocess produces).
+      proc.emit("close", null, "SIGKILL");
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+      const eventTypes = mockStream._events.map((e: any) => e.type);
+      // Cancellation is not a normal "done"/"stop" completion — it must be
+      // reported through the dedicated error event with reason "aborted",
+      // per the AssistantMessageEvent contract in @earendil-works/pi-ai.
+      expect(eventTypes).not.toContain("done");
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.reason).toBe("aborted");
+      expect(errorEvent.error.stopReason).toBe("aborted");
     });
   });
 
@@ -1786,32 +1793,68 @@ describe("streamViaCli", () => {
     });
   });
 
-  describe("session resume via options.sessionId", () => {
-    it("passes --resume when sessionId option is provided on subsequent turn", async () => {
-      const model = mockModels[0] as any;
-      const context = {
-        messages: [
-          { role: "user", content: "Hello" },
-          { role: "assistant", content: "Hi" },
-          { role: "user", content: "Follow-up" },
-        ],
-      };
+  /** Drives one streamViaCli call to a normal, durable, text-only completion. */
+  async function completeTextTurn(
+    model: any,
+    context: any,
+    options: any,
+  ): Promise<any> {
+    streamViaCli(model, context, options);
+    await vi.advanceTimersByTimeAsync(0);
+    const proc = (spawn as any).mock.results[
+      (spawn as any).mock.results.length - 1
+    ].value;
+    const lines = [
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "message_start",
+          message: { usage: { input_tokens: 10, output_tokens: 0 } },
+        },
+      }),
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        },
+      }),
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "hi" },
+        },
+      }),
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_stop", index: 0 },
+      }),
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 1 },
+        },
+      }),
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "message_stop" },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", result: "hi" }),
+    ];
+    for (const line of lines) proc.stdout.write(line + "\n");
+    proc.stdout.end();
+    await vi.advanceTimersByTimeAsync(100);
+    vi.advanceTimersByTime(500);
+    return proc;
+  }
 
-      streamViaCli(model, context, { sessionId: "sess-abc-123" } as any);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const args = (spawn as any).mock.calls[0][1] as string[];
-      expect(args).toContain("--resume");
-      const idx = args.indexOf("--resume");
-      expect(args[idx + 1]).toBe("sess-abc-123");
-
-      // Clean up
-      const proc = (spawn as any).mock.results[0].value;
-      proc.stdout.end();
-      await vi.advanceTimersByTimeAsync(100);
-    });
-
-    it("passes --session-id on first turn when sessionId provided", async () => {
+  describe("session resume via options.sessionId (durable continuation)", () => {
+    it("passes a fresh Claude --session-id on the first turn, never pi's own id", async () => {
       const model = mockModels[0] as any;
       const context = {
         messages: [{ role: "user", content: "Hello" }],
@@ -1824,7 +1867,8 @@ describe("streamViaCli", () => {
       expect(args).not.toContain("--resume");
       expect(args).toContain("--session-id");
       const idx = args.indexOf("--session-id");
-      expect(args[idx + 1]).toBe("sess-new");
+      expect(args[idx + 1]).toMatch(/^[0-9a-f-]{36}$/);
+      expect(args[idx + 1]).not.toBe("sess-new");
 
       // Clean up
       const proc = (spawn as any).mock.results[0].value;
@@ -1851,33 +1895,192 @@ describe("streamViaCli", () => {
       await vi.advanceTimersByTimeAsync(100);
     });
 
-    it("uses buildResumePrompt when sessionId is provided (sends only new content)", async () => {
+    it("does NOT resume on the next call when the first turn never durably completed (no prior result)", async () => {
       const model = mockModels[0] as any;
-      const context = {
+      const piSessionId = "sess-never-durable";
+
+      streamViaCli(model, { messages: [{ role: "user", content: "Hello" }] }, {
+        sessionId: piSessionId,
+      } as any);
+      await vi.advanceTimersByTimeAsync(0);
+      // First turn's subprocess closes without ever emitting "result".
+      const proc1 = (spawn as any).mock.results[0].value;
+      proc1.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const context2 = {
+        messages: [
+          { role: "user", content: "Hello" },
+          { role: "assistant", content: "partial" },
+          { role: "user", content: "Follow-up" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const args = (spawn as any).mock.calls[1][1] as string[];
+      expect(args).not.toContain("--resume");
+      // Rebuild mints a fresh id, never pi's own session id a second time.
+      expect(args).toContain("--session-id");
+      const idx = args.indexOf("--session-id");
+      expect(args[idx + 1]).not.toBe(piSessionId);
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("passes --resume once the prior turn for the same sessionId durably completed", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-durable";
+
+      await completeTextTurn(
+        model,
+        { messages: [{ role: "user", content: "Hello" }] },
+        { sessionId: piSessionId } as any,
+      );
+      const firstArgs = (spawn as any).mock.calls[0][1] as string[];
+      const firstCliSessionId =
+        firstArgs[firstArgs.indexOf("--session-id") + 1];
+      expect(firstCliSessionId).not.toBe(piSessionId);
+
+      const context2 = {
+        messages: [
+          { role: "user", content: "Hello" },
+          { role: "assistant", content: "hi" },
+          { role: "user", content: "Follow-up" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const args = (spawn as any).mock.calls[1][1] as string[];
+      expect(args).toContain("--resume");
+      const idx = args.indexOf("--resume");
+      expect(args[idx + 1]).toBe(firstCliSessionId);
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("uses buildResumePrompt (sends only the tail appended since the durable cut point, not the full history) once resuming", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-resume";
+
+      await completeTextTurn(
+        model,
+        { messages: [{ role: "user", content: "first message" }] },
+        { sessionId: piSessionId } as any,
+      );
+
+      const context2 = {
         messages: [
           { role: "user", content: "first message" },
           { role: "assistant", content: "response" },
           { role: "user", content: "follow-up" },
         ],
       };
-
-      streamViaCli(model, context, { sessionId: "sess-resume" } as any);
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
       await vi.advanceTimersByTimeAsync(0);
 
-      const proc = (spawn as any).mock.results[0].value;
-      const written = proc.stdin.write.mock.calls[0][0] as string;
+      const proc2 = (spawn as any).mock.results[1].value;
+      const written = proc2.stdin.write.mock.calls[0][0] as string;
       const parsed = JSON.parse(written.trim());
-      // Should only contain the latest user message, not full history
-      expect(parsed.message.content).toBe("follow-up");
+      // The durable turn only covered ["first message"] -- everything from
+      // there on (the echoed assistant response, then the new user message)
+      // is the tail and must be replayed in full, not just the latest user
+      // message, and never the original "first message" itself.
+      expect(parsed.message.content).toBe(
+        "ASSISTANT:\nresponse\nUSER:\nfollow-up",
+      );
+      expect(parsed.message.content).not.toContain("first message");
 
-      // Clean up
-      proc.stdout.end();
+      proc2.stdout.end();
       await vi.advanceTimersByTimeAsync(100);
     });
 
-    it("does not pass system prompt when resuming", async () => {
+    it("preserves two consecutive new user steering messages when resuming, instead of dropping the earlier one", async () => {
       const model = mockModels[0] as any;
-      const context = {
+      const piSessionId = "sess-resume-two-user";
+
+      await completeTextTurn(
+        model,
+        { messages: [{ role: "user", content: "first message" }] },
+        { sessionId: piSessionId } as any,
+      );
+
+      const context2 = {
+        messages: [
+          { role: "user", content: "first message" },
+          { role: "assistant", content: "response" },
+          { role: "user", content: "first steering message" },
+          { role: "user", content: "second steering message" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      const written = proc2.stdin.write.mock.calls[0][0] as string;
+      const parsed = JSON.parse(written.trim());
+      expect(parsed.message.content).toContain("first steering message");
+      expect(parsed.message.content).toContain("second steering message");
+
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("does not resume (rebuilds full history) when the durable prefix was rewritten underneath it (branch/compaction)", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-resume-compacted";
+
+      await completeTextTurn(
+        model,
+        { messages: [{ role: "user", content: "original first message" }] },
+        { sessionId: piSessionId } as any,
+      );
+
+      // The durable prefix's own message was rewritten (e.g. a compaction
+      // summary replaced it) rather than merely appended after -- this must
+      // force a full rebuild, never a --resume with a stale prompt.
+      const context2 = {
+        messages: [
+          { role: "user", content: "[compacted summary]" },
+          { role: "user", content: "follow-up" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const args = (spawn as any).mock.calls[1][1] as string[];
+      expect(args).not.toContain("--resume");
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      const written = proc2.stdin.write.mock.calls[0][0] as string;
+      const parsed = JSON.parse(written.trim());
+      // Full rebuild: both messages present, not just a resume-style tail.
+      expect(parsed.message.content).toContain("[compacted summary]");
+      expect(parsed.message.content).toContain("follow-up");
+
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("does not pass system prompt once resuming", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-resume-2";
+
+      await completeTextTurn(
+        model,
+        {
+          messages: [{ role: "user", content: "Hello" }],
+          systemPrompt: "Be helpful",
+        },
+        { sessionId: piSessionId } as any,
+      );
+
+      const context2 = {
         messages: [
           { role: "user", content: "Hello" },
           { role: "assistant", content: "Hi" },
@@ -1885,18 +2088,508 @@ describe("streamViaCli", () => {
         ],
         systemPrompt: "Be helpful",
       };
-
-      streamViaCli(model, context, { sessionId: "sess-resume" } as any);
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
       await vi.advanceTimersByTimeAsync(0);
 
-      const args = (spawn as any).mock.calls[0][1] as string[];
+      const args = (spawn as any).mock.calls[1][1] as string[];
       expect(args).toContain("--resume");
       expect(args).not.toContain("--append-system-prompt");
 
-      // Clean up
-      const proc = (spawn as any).mock.results[0].value;
-      proc.stdout.end();
+      const proc2 = (spawn as any).mock.results[1].value;
+      proc2.stdout.end();
       await vi.advanceTimersByTimeAsync(100);
     });
+
+    it("resumes using the CLI's own reported session_id when it differs from what was requested", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-reported";
+
+      streamViaCli(model, { messages: [{ role: "user", content: "Hello" }] }, {
+        sessionId: piSessionId,
+      } as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc1 = (spawn as any).mock.results[0].value;
+      const lines = [
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "message_stop" },
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          result: "hi",
+          session_id: "cli-actual-id",
+        }),
+      ];
+      for (const line of lines) proc1.stdout.write(line + "\n");
+      proc1.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+      vi.advanceTimersByTime(500);
+
+      const context2 = {
+        messages: [
+          { role: "user", content: "Hello" },
+          { role: "assistant", content: "hi" },
+          { role: "user", content: "Follow-up" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const args = (spawn as any).mock.calls[1][1] as string[];
+      const idx = args.indexOf("--resume");
+      expect(args[idx + 1]).toBe("cli-actual-id");
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+  });
+
+  describe("continuation state after break-early", () => {
+    it("next call does not resume, rebuilds full history including the tool call/result, starts a fresh CLI session id, and a later durable turn resumes that replacement id", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-break-early";
+
+      // Turn 1: assistant calls a built-in tool -- break-early kills the
+      // subprocess before the CLI ever emits "result".
+      streamViaCli(
+        model,
+        { messages: [{ role: "user", content: "Read a file" }] },
+        { sessionId: piSessionId } as any,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const proc1 = (spawn as any).mock.results[0].value;
+      const breakEarlyLines = [
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: {
+              type: "tool_use",
+              id: "tool_1",
+              name: "Read",
+              input: "",
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_delta",
+            index: 0,
+            delta: {
+              type: "input_json_delta",
+              partial_json: '{"file_path":"/foo.ts"}',
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "content_block_stop", index: 0 },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_delta",
+            delta: { stop_reason: "tool_use" },
+            usage: { output_tokens: 5 },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "message_stop" },
+        }),
+      ];
+      for (const line of breakEarlyLines) proc1.stdout.write(line + "\n");
+      proc1.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(proc1.kill).toHaveBeenCalledWith("SIGKILL");
+      const firstArgs = (spawn as any).mock.calls[0][1] as string[];
+      // First-ever turn for this pi session uses a fresh Claude id so it
+      // cannot collide with a transcript left by an earlier runtime.
+      expect(firstArgs).not.toContain("--resume");
+      expect(firstArgs).toContain("--session-id");
+      const firstCliSessionId =
+        firstArgs[firstArgs.indexOf("--session-id") + 1];
+      expect(firstCliSessionId).not.toBe(piSessionId);
+
+      // Turn 2: pi executed the tool locally and follows up with the tool
+      // result -- this is exactly the call that must not resume stale state.
+      const context2 = {
+        messages: [
+          { role: "user", content: "Read a file" },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "tool_1",
+                name: "read",
+                arguments: { file_path: "/foo.ts" },
+              },
+            ],
+          },
+          { role: "toolResult", content: "file contents", toolName: "read" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const secondArgs = (spawn as any).mock.calls[1][1] as string[];
+      expect(secondArgs).not.toContain("--resume");
+      expect(secondArgs).toContain("--session-id");
+      const secondCliSessionId =
+        secondArgs[secondArgs.indexOf("--session-id") + 1];
+      // Fresh id -- distinct from both pi's own session id and the broken CLI id.
+      expect(secondCliSessionId).not.toBe(piSessionId);
+      expect(secondCliSessionId).not.toBe(firstCliSessionId);
+
+      const proc2 = (spawn as any).mock.results[1].value;
+      const written = proc2.stdin.write.mock.calls[0][0] as string;
+      const parsed = JSON.parse(written.trim());
+      // Full history was rebuilt -- includes the historical tool call and
+      // its result, not just a "new tail" the way a --resume would.
+      expect(String(parsed.message.content)).toContain("Read a file");
+      expect(String(parsed.message.content)).toContain("file contents");
+
+      // Turn 2 completes durably this time.
+      const turn2ResultLines = [
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "Here it is." },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "content_block_stop", index: 0 },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_delta",
+            delta: { stop_reason: "end_turn" },
+            usage: { output_tokens: 3 },
+          },
+        }),
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "message_stop" },
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          result: "Here it is.",
+        }),
+      ];
+      for (const line of turn2ResultLines) proc2.stdout.write(line + "\n");
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+      vi.advanceTimersByTime(500);
+
+      // Turn 3: a later durable turn resumes the replacement id from turn 2,
+      // not the original broken one.
+      const context3 = {
+        messages: [
+          ...context2.messages,
+          { role: "assistant", content: "Here it is." },
+          { role: "user", content: "Thanks!" },
+        ],
+      };
+      streamViaCli(model, context3, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const thirdArgs = (spawn as any).mock.calls[2][1] as string[];
+      expect(thirdArgs).toContain("--resume");
+      const resumedId = thirdArgs[thirdArgs.indexOf("--resume") + 1];
+      expect(resumedId).toBe(secondCliSessionId);
+
+      const proc3 = (spawn as any).mock.results[2].value;
+      proc3.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+  });
+
+  describe("abnormal termination outside intentional break-early", () => {
+    it("emits a valid aborted error event when the subprocess is signal-terminated mid-turn (not break-early, not caller abort)", async () => {
+      const model = mockModels[0] as any;
+      const context = { messages: [{ role: "user", content: "Hello" }] };
+
+      streamViaCli(model, context);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = (spawn as any).mock.results[0].value;
+
+      proc.stdout.write(
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+        }) + "\n",
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Terminated by a signal we never sent as part of break-early or a
+      // caller-requested abort -- e.g. an external kill, or killAllProcesses()
+      // during session_shutdown/reload racing with an in-flight turn.
+      proc.emit("close", null, "SIGTERM");
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+      const eventTypes = mockStream._events.map((e: any) => e.type);
+      expect(eventTypes).not.toContain("done");
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.reason).toBe("aborted");
+      expect(errorEvent.error.stopReason).toBe("aborted");
+      expect(errorEvent.error.errorMessage).toContain("SIGTERM");
+    });
+
+    it("does not fabricate a successful done when the subprocess closes (stdout EOF) without ever emitting a result -- e.g. a session_shutdown/reload kill", async () => {
+      const model = mockModels[0] as any;
+      const context = { messages: [{ role: "user", content: "Hello" }] };
+
+      streamViaCli(model, context);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = (spawn as any).mock.results[0].value;
+
+      proc.stdout.write(
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          },
+        }) + "\n",
+      );
+      proc.stdout.write(
+        JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "partial" },
+          },
+        }) + "\n",
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The subprocess is torn down externally -- stdout just ends, with no
+      // "result" line ever written and no proc "close" event fired (the
+      // race this test guards: readline sees EOF before/without a signal
+      // being observed on the process itself).
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+      const eventTypes = mockStream._events.map((e: any) => e.type);
+      expect(eventTypes).not.toContain("done");
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.reason).toBe("aborted");
+      expect(mockStream.end).toHaveBeenCalled();
+    });
+
+    it("invalidates continuation state after a signal-terminated close so the next call does not resume", async () => {
+      const model = mockModels[0] as any;
+      const piSessionId = "sess-killed-mid-turn";
+
+      await completeTextTurn(
+        model,
+        { messages: [{ role: "user", content: "Hello" }] },
+        { sessionId: piSessionId } as any,
+      );
+
+      const firstArgs = (spawn as any).mock.calls[0][1] as string[];
+      expect(firstArgs).not.toContain("--resume");
+
+      // Turn 2 resumes correctly...
+      const context2 = {
+        messages: [
+          { role: "user", content: "Hello" },
+          { role: "assistant", content: "hi" },
+          { role: "user", content: "Tell me more" },
+        ],
+      };
+      streamViaCli(model, context2, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const secondArgs = (spawn as any).mock.calls[1][1] as string[];
+      expect(secondArgs).toContain("--resume");
+
+      // ...but turn 2 is killed by an external signal mid-turn, never
+      // reaching "result".
+      const proc2 = (spawn as any).mock.results[1].value;
+      proc2.emit("close", null, "SIGKILL");
+      proc2.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+
+      // Turn 3 must rebuild, not resume the now-untrusted session.
+      const context3 = {
+        messages: [
+          ...context2.messages,
+          { role: "assistant", content: "more" },
+          { role: "user", content: "And more" },
+        ],
+      };
+      streamViaCli(model, context3, { sessionId: piSessionId } as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const thirdArgs = (spawn as any).mock.calls[2][1] as string[];
+      expect(thirdArgs).not.toContain("--resume");
+
+      const proc3 = (spawn as any).mock.results[2].value;
+      proc3.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+  });
+
+  describe("setup failure before the event bridge exists", () => {
+    it("ends the stream with a valid error event when prompt building throws synchronously", async () => {
+      const model = mockModels[0] as any;
+      // Missing `messages` makes buildPrompt's internal array access throw
+      // before spawnClaude (and therefore the event bridge) ever runs.
+      const context = {} as any;
+
+      streamViaCli(model, context);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // No subprocess was ever spawned -- the failure happened before that.
+      expect(spawn).not.toHaveBeenCalled();
+
+      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+      const errorEvent = mockStream._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(errorEvent).toBeDefined();
+      expect(errorEvent.reason).toBe("error");
+      expect(errorEvent.error.role).toBe("assistant");
+      expect(errorEvent.error.stopReason).toBe("error");
+      expect(typeof errorEvent.error.errorMessage).toBe("string");
+      expect(mockStream.end).toHaveBeenCalled();
+    });
+  });
+});
+
+describe("concurrent requests: temp file ownership and cleanup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function schemaPathFor(mcpConfigPath: string): string {
+    const config = JSON.parse(readFileSync(mcpConfigPath, "utf-8"));
+    return config.mcpServers["custom-tools"].args[1];
+  }
+
+  function systemPromptPathFor(spawnCallIndex: number): string {
+    const args = (spawn as any).mock.calls[spawnCallIndex][1] as string[];
+    const idx = args.indexOf("--append-system-prompt");
+    return args[idx + 1];
+  }
+
+  function completeRequest(procIndex: number) {
+    const proc = (spawn as any).mock.results[procIndex].value;
+    proc.stdout.write(
+      JSON.stringify({ type: "result", subtype: "success", result: "ok" }) +
+        "\n",
+    );
+    proc.stdout.end();
+  }
+
+  it("finishing one request's subprocess never deletes another in-flight request's system prompt or MCP files", async () => {
+    const model = mockModels[0] as any;
+
+    const mcpConfigPathA = writeMcpConfig([
+      { name: "toolA", description: "Tool A", inputSchema: {} },
+    ]);
+    const mcpConfigPathB = writeMcpConfig([
+      { name: "toolB", description: "Tool B", inputSchema: {} },
+    ]);
+    const schemaPathA = schemaPathFor(mcpConfigPathA);
+    const schemaPathB = schemaPathFor(mcpConfigPathB);
+
+    // Two requests in flight at once, each with its own system prompt and
+    // MCP config/schema pair (mirrors two overlapping streamSimple turns).
+    streamViaCli(
+      model,
+      { messages: [{ role: "user", content: "A" }], systemPrompt: "Prompt A" },
+      { mcpConfigPath: mcpConfigPathA } as any,
+    );
+    streamViaCli(
+      model,
+      { messages: [{ role: "user", content: "B" }], systemPrompt: "Prompt B" },
+      { mcpConfigPath: mcpConfigPathB } as any,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sysPromptPathA = systemPromptPathFor(0);
+    const sysPromptPathB = systemPromptPathFor(1);
+    expect(sysPromptPathA).not.toBe(sysPromptPathB);
+
+    // Everything is on disk while both requests are still in flight.
+    expect(existsSync(sysPromptPathA)).toBe(true);
+    expect(existsSync(sysPromptPathB)).toBe(true);
+    expect(existsSync(mcpConfigPathA)).toBe(true);
+    expect(existsSync(mcpConfigPathB)).toBe(true);
+    expect(existsSync(schemaPathA)).toBe(true);
+    expect(existsSync(schemaPathB)).toBe(true);
+
+    // Request A completes first.
+    completeRequest(0);
+    await vi.advanceTimersByTimeAsync(100);
+
+    // A's own files are gone; B's are untouched since B hasn't completed.
+    expect(existsSync(sysPromptPathA)).toBe(false);
+    expect(existsSync(mcpConfigPathA)).toBe(false);
+    expect(existsSync(schemaPathA)).toBe(false);
+    expect(existsSync(sysPromptPathB)).toBe(true);
+    expect(existsSync(mcpConfigPathB)).toBe(true);
+    expect(existsSync(schemaPathB)).toBe(true);
+    expect(readFileSync(sysPromptPathB, "utf-8")).toBe("Prompt B");
+
+    // Request B completes afterwards and cleans up only its own files.
+    completeRequest(1);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(existsSync(sysPromptPathB)).toBe(false);
+    expect(existsSync(mcpConfigPathB)).toBe(false);
+    expect(existsSync(schemaPathB)).toBe(false);
   });
 });

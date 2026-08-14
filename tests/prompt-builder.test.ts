@@ -913,29 +913,72 @@ describe("buildSystemPrompt", () => {
 });
 
 describe("buildResumePrompt", () => {
-  it("returns empty string for empty messages array", () => {
-    expect(buildResumePrompt({ messages: [] })).toBe("");
+  describe("unsafe cut points conservatively fall back (null -> caller rebuilds)", () => {
+    it("returns null for an empty messages array", () => {
+      expect(buildResumePrompt({ messages: [] }, 0)).toBeNull();
+    });
+
+    it("returns null when the tail is empty (cutIndex === messages.length, nothing appended since the durable point)", () => {
+      const context = {
+        messages: [{ role: "user", content: "hi" }],
+      };
+      expect(buildResumePrompt(context, 1)).toBeNull();
+    });
+
+    it("returns null when cutIndex is negative", () => {
+      const context = {
+        messages: [{ role: "user", content: "hi" }],
+      };
+      expect(buildResumePrompt(context, -1)).toBeNull();
+    });
+
+    it("returns null when cutIndex is past the end of messages (a rewritten/shrunk tail the resolver should already have rejected)", () => {
+      const context = {
+        messages: [{ role: "user", content: "hi" }],
+      };
+      expect(buildResumePrompt(context, 5)).toBeNull();
+    });
   });
 
-  it("returns just the user message text for a single user message", () => {
-    const context = {
-      messages: [{ role: "user", content: "Hello world" }],
-    };
-    expect(buildResumePrompt(context)).toBe("Hello world");
-  });
-
-  it("extracts only the last user message from a multi-turn conversation", () => {
+  it("replays a single new user message with the same USER: label used elsewhere (existing normal one-user resume)", () => {
     const context = {
       messages: [
-        { role: "user", content: "First question" },
-        { role: "assistant", content: "First answer" },
-        { role: "user", content: "Follow-up question" },
+        { role: "user", content: "first message" },
+        { role: "assistant", content: "first answer" },
+        { role: "user", content: "follow-up" },
       ],
     };
-    expect(buildResumePrompt(context)).toBe("Follow-up question");
+    expect(buildResumePrompt(context, 2)).toBe("USER:\nfollow-up");
   });
 
-  it("includes tool results preceding the final user message", () => {
+  it("preserves two consecutive new user steering messages, in order, instead of dropping the earlier one", () => {
+    const context = {
+      messages: [
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "hi" },
+        { role: "user", content: "first steering message" },
+        { role: "user", content: "second steering message" },
+      ],
+    };
+    const result = buildResumePrompt(context, 2) as string;
+    expect(result).toBe(
+      "USER:\nfirst steering message\nUSER:\nsecond steering message",
+    );
+  });
+
+  it("includes an appended assistant message in the tail rather than silently dropping it", () => {
+    const context = {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "echoed assistant reply" },
+        { role: "user", content: "continue" },
+      ],
+    };
+    const result = buildResumePrompt(context, 1) as string;
+    expect(result).toBe("ASSISTANT:\nechoed assistant reply\nUSER:\ncontinue");
+  });
+
+  it("includes a tool-result sequence appended after the cut point, ending in a new user message", () => {
     const context = {
       messages: [
         { role: "user", content: "Read a file" },
@@ -957,13 +1000,39 @@ describe("buildResumePrompt", () => {
         { role: "user", content: "Now explain it" },
       ],
     };
-    const result = buildResumePrompt(context) as string;
+    const result = buildResumePrompt(context, 1) as string;
     expect(result).toContain("TOOL RESULT (historical Read):");
     expect(result).toContain("file contents here");
     expect(result).toContain("Now explain it");
   });
 
-  it("includes multiple tool results preceding the final user message", () => {
+  it("includes a tool-result sequence with no trailing new user message (continuing a tool loop)", () => {
+    const context = {
+      messages: [
+        { role: "user", content: "Read a file" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "read",
+              arguments: { path: "/foo.ts" },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolName: "read",
+          content: "file contents here",
+        },
+      ],
+    };
+    const result = buildResumePrompt(context, 1) as string;
+    expect(result).toContain("TOOL RESULT (historical Read):");
+    expect(result).toContain("file contents here");
+  });
+
+  it("includes multiple tool results in the appended tail", () => {
     const context = {
       messages: [
         { role: "user", content: "Read two files" },
@@ -995,7 +1064,7 @@ describe("buildResumePrompt", () => {
         { role: "user", content: "Compare them" },
       ],
     };
-    const result = buildResumePrompt(context) as string;
+    const result = buildResumePrompt(context, 1) as string;
     expect(result).toContain("contents of a");
     expect(result).toContain("contents of b");
     expect(result).toContain("Compare them");
@@ -1017,20 +1086,13 @@ describe("buildResumePrompt", () => {
         { role: "user", content: "Check status" },
       ],
     };
-    const result = buildResumePrompt(context) as string;
+    const result = buildResumePrompt(context, 1) as string;
     expect(result).toContain("TOOL RESULT (deploy):");
     expect(result).toContain("Deployed successfully");
     expect(result).toContain("Check status");
   });
 
-  it("returns empty string when no user message found", () => {
-    const context = {
-      messages: [{ role: "assistant", content: "Hello" }],
-    };
-    expect(buildResumePrompt(context)).toBe("");
-  });
-
-  it("handles content blocks array for user message", () => {
+  it("handles content blocks array for a user message", () => {
     const context = {
       messages: [
         {
@@ -1039,12 +1101,13 @@ describe("buildResumePrompt", () => {
         },
       ],
     };
-    expect(buildResumePrompt(context)).toBe("Hello from blocks");
+    expect(buildResumePrompt(context, 0)).toBe("USER:\nHello from blocks");
   });
 
-  it("handles images in the final user message by returning ContentBlock[]", () => {
+  it("handles images in the tail's final user message by returning ContentBlock[]", () => {
     const context = {
       messages: [
+        { role: "user", content: "earlier" },
         {
           role: "user",
           content: [
@@ -1058,10 +1121,29 @@ describe("buildResumePrompt", () => {
         },
       ],
     };
-    const result = buildResumePrompt(context);
+    const result = buildResumePrompt(context, 1);
     expect(Array.isArray(result)).toBe(true);
     expect((result as any[]).length).toBe(2);
     expect((result as any[])[0].type).toBe("text");
     expect((result as any[])[1].type).toBe("image");
+  });
+
+  it("warns when a tail message has an invalid image block that falls back to a placeholder", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const context = {
+      messages: [
+        { role: "user", content: "earlier" },
+        {
+          role: "toolResult",
+          toolName: "read",
+          content: [{ type: "image" }],
+        },
+      ],
+    };
+    buildResumePrompt(context, 1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("image(s) in conversation history"),
+    );
+    warnSpy.mockRestore();
   });
 });

@@ -35,15 +35,20 @@ export const TOOL_MAPPINGS: ToolMapping[] = [
 /** Prefix for custom pi tools exposed via MCP. */
 export const CUSTOM_TOOLS_MCP_PREFIX = "mcp__custom-tools__";
 
-/** Set of built-in pi tool names derived from TOOL_MAPPINGS for O(1) lookup. */
-const BUILT_IN_PI_NAMES = new Set(TOOL_MAPPINGS.map((m) => m.pi));
+/**
+ * Set of pi tool names this bridge can translate to/from Claude CLI tool
+ * calls, derived from TOOL_MAPPINGS (the single source of truth). A pi tool
+ * not in this set — whether built-in (e.g. "ls") or custom — has no Claude
+ * CLI counterpart the event bridge or prompt builder knows how to handle.
+ */
+export const BUILT_IN_PI_TOOL_NAMES = new Set(TOOL_MAPPINGS.map((m) => m.pi));
 
 /**
  * Check if a pi tool name is a custom tool (not one of the 6 built-in tools).
  * Used by prompt builder to decide whether to add MCP prefix in history replay.
  */
 export function isCustomToolName(piName: string): boolean {
-  return !BUILT_IN_PI_NAMES.has(piName);
+  return !BUILT_IN_PI_TOOL_NAMES.has(piName);
 }
 
 /**

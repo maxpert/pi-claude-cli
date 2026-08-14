@@ -12,14 +12,21 @@
  *    built-in or custom-tools MCP tool_use blocks are seen
  * 8. Hardened lifecycle: inactivity timeout, subprocess exit handler,
  *    streamEnded guard, abort via SIGKILL, process registry
+ * 9. Only --resume's a CLI session once its prior turn durably completed
+ *    (see session-continuity.ts) -- break-early, errors, aborts, timeouts,
+ *    and abnormal closes all rebuild full context into a fresh CLI session
+ *    id on the next call rather than risking a stale --resume
  */
 
 import { createInterface } from "node:readline";
+import type { ChildProcess } from "node:child_process";
 import {
-  AssistantMessageEventStream,
+  createAssistantMessageEventStream,
+  type AssistantMessage,
+  type AssistantMessageEventStream,
   type Model,
   type SimpleStreamOptions,
-} from "@mariozechner/pi-ai";
+} from "@earendil-works/pi-ai";
 import {
   buildPrompt,
   buildSystemPrompt,
@@ -34,11 +41,19 @@ import {
   registerProcess,
   cleanupSystemPromptFile,
 } from "./process-manager.js";
+import { cleanupMcpConfigFiles } from "./mcp-config.js";
 import { parseLine } from "./stream-parser.js";
 import { createEventBridge } from "./event-bridge.js";
 import { handleControlRequest } from "./control-handler.js";
 import { mapThinkingEffort } from "./thinking-config.js";
 import { isPiKnownClaudeTool } from "./tool-mapping.js";
+import {
+  beginTurn,
+  resolveResumeSessionId,
+  resolveNewCliSessionId,
+  markContinuationDurable,
+  invalidateContinuation,
+} from "./session-continuity.js";
 /** Inactivity timeout: kill subprocess if no stdout for 180 seconds (3 minutes). */
 const INACTIVITY_TIMEOUT_MS = 180_000;
 
@@ -70,30 +85,66 @@ export function streamViaCli(
   context: { messages: any[]; systemPrompt?: string },
   options?: StreamViaCLiOptions,
 ): AssistantMessageEventStream {
-  // @ts-expect-error — tsc can't verify AssistantMessageEventStream is a value
-  // through pi-ai's `export *` re-export chain. The class constructor exists at runtime.
-  const stream = new AssistantMessageEventStream();
+  const stream = createAssistantMessageEventStream();
 
   (async () => {
-    let proc: ReturnType<typeof spawnClaude> | undefined;
+    let proc: ChildProcess | undefined;
+    let systemPromptFilePath: string | undefined;
     let abortHandler: (() => void) | undefined;
+    // Guard against double stream.end() / double terminal events. Declared
+    // outside the try block so the catch handler (which can fire before or
+    // after other terminal-event paths) can see and honor it too.
+    let streamEnded = false;
+    // Guard against buffered readline lines firing after rl.close(), and
+    // against endStreamWithError firing after an intentional break-early
+    // kill. Declared before the abort handler below since an
+    // already-aborted signal can call endStreamWithError synchronously.
+    let broken = false;
+    // pi's session id for this conversation, used as the key into
+    // session-continuity's per-session continuation state. Declared outside
+    // the try block so the catch handler can invalidate continuation too.
+    const piSessionId = options?.sessionId;
+    // This turn's CAS token for session-continuity's writes (see
+    // session-continuity.ts's concurrency doc). Claimed unconditionally and
+    // outside the try block -- alongside piSessionId -- so it's available
+    // to every invalidateContinuation/markContinuationDurable call on every
+    // path, including the catch handler for a failure before it would
+    // otherwise be computed.
+    const myGeneration = beginTurn(piSessionId);
+    // The CLI session id actually used for this turn (resumed or freshly
+    // minted), tracked so the result handler can mark it durable and any
+    // failure path can invalidate exactly what ran.
+    let cliSessionIdForThisTurn: string | undefined;
 
     try {
       const cwd = options?.cwd ?? process.cwd();
 
-      // Resume if pi provides a session ID AND this isn't the first turn.
-      // Pi passes sessionId on every call (including first), but we can only
-      // --resume a CLI session that already exists on disk from a prior turn.
+      // Only --resume when the prior CLI turn for this pi session completed
+      // durably and pi's history still has it as an unchanged prefix (see
+      // session-continuity.ts). Anything else -- first turn, a prior
+      // break-early/error/aborted turn, or a branch/compaction that rewrote
+      // history underneath us -- rebuilds full context into a fresh CLI
+      // session instead of risking a stale --resume.
+      const resumePoint = resolveResumeSessionId(piSessionId, context.messages);
+      // buildResumePrompt replays every message from resumePoint.cutIndex
+      // onward -- the exact durable cut point, never a role-adjacency guess
+      // -- and returns null if that turns out to be unsafe (e.g. an empty
+      // tail), in which case this turn conservatively falls back to a full
+      // rebuild exactly as if resumePoint had never resolved.
+      const resumePrompt = resumePoint
+        ? buildResumePrompt(context, resumePoint.cutIndex)
+        : null;
       const resumeSessionId =
-        options?.sessionId && context.messages.length > 1
-          ? options.sessionId
-          : undefined;
+        resumePrompt !== null ? resumePoint!.cliSessionId : undefined;
+      const newCliSessionId = resumeSessionId
+        ? undefined
+        : resolveNewCliSessionId(piSessionId);
+      cliSessionIdForThisTurn = resumeSessionId ?? newCliSessionId;
 
-      // Build prompt: if resuming, only send the latest user turn;
-      // otherwise build the full flattened conversation history
-      const prompt = resumeSessionId
-        ? buildResumePrompt(context)
-        : buildPrompt(context);
+      // Build prompt: if resuming, only send the tail appended since the
+      // durable cut point; otherwise build the full flattened conversation
+      // history.
+      const prompt = resumeSessionId ? resumePrompt! : buildPrompt(context);
       const systemPrompt = resumeSessionId
         ? undefined
         : buildSystemPrompt(context, cwd);
@@ -106,14 +157,16 @@ export function streamViaCli(
       );
 
       // Spawn subprocess
-      proc = spawnClaude(model.id, systemPrompt || undefined, {
+      const spawnResult = spawnClaude(model.id, systemPrompt || undefined, {
         cwd,
         signal: options?.signal,
         effort,
         mcpConfigPath: options?.mcpConfigPath,
         resumeSessionId,
-        newSessionId: !resumeSessionId ? options?.sessionId : undefined,
+        newSessionId: newCliSessionId,
       });
+      proc = spawnResult.proc;
+      systemPromptFilePath = spawnResult.systemPromptFilePath;
       const getStderr = captureStderr(proc);
 
       // Register in global process registry for teardown cleanup
@@ -125,35 +178,32 @@ export function streamViaCli(
       // Create event bridge (before endStreamWithError so bridge is in scope)
       const bridge = createEventBridge(stream, model);
 
-      // Guard against double stream.end() and double error events.
-      // First error path wins; subsequent ones are no-ops.
-      let streamEnded = false;
-
       /**
-       * End the stream with an error, using a "done" event instead of "error".
-       *
-       * Why "done" not "error": AssistantMessageEventStream.extractResult()
-       * returns event.error (a string) for error events, but agent-loop.js
-       * then calls message.content.filter() on the result, crashing because
-       * a string has no .content property. By pushing "done" with a valid
-       * AssistantMessage (content:[]), pi gets a well-formed object.
+       * End the stream with a proper "error" AssistantMessageEvent: reason
+       * "error" or "aborted", and an AssistantMessage carrying that same
+       * stopReason plus errorMessage, per @earendil-works/pi-ai's contract.
        */
-      function endStreamWithError(errMsg: string) {
+      function endStreamWithError(
+        errMsg: string,
+        reason: "error" | "aborted" = "error",
+      ) {
         if (streamEnded || broken) return;
         streamEnded = true;
+        // Every error/aborted path means this turn never reached a durable
+        // "result" -- the CLI session this turn used (if any) must not be
+        // resumed from on the next call.
+        invalidateContinuation(
+          piSessionId,
+          cliSessionIdForThisTurn,
+          myGeneration,
+        );
         const output = bridge.getOutput();
-        const errorMessage = {
+        const errorMessage: AssistantMessage = {
           ...output,
-          content: output.content?.length
-            ? output.content
-            : [{ type: "text" as const, text: `Error: ${errMsg}` }],
-          stopReason: "stop" as const,
+          stopReason: reason,
+          errorMessage: errMsg,
         };
-        stream.push({
-          type: "done",
-          reason: "stop",
-          message: errorMessage,
-        } as any);
+        stream.push({ type: "error", reason, error: errorMessage });
         stream.end();
       }
 
@@ -170,12 +220,15 @@ export function streamViaCli(
         }, INACTIVITY_TIMEOUT_MS);
       }
 
-      // Set up abort signal handler -- uses SIGKILL for immediate force-kill
+      // Set up abort signal handler -- uses SIGKILL for immediate force-kill,
+      // and ends the stream with a proper "aborted" error event right away
+      // rather than waiting on subprocess/readline teardown to notice.
       if (options?.signal) {
         abortHandler = () => {
           if (proc) {
             forceKillProcess(proc);
           }
+          endStreamWithError("Claude CLI request was aborted", "aborted");
         };
 
         if (options.signal.aborted) {
@@ -187,8 +240,13 @@ export function streamViaCli(
 
       // Track tool_use blocks for break-early decision at message_stop
       let sawBuiltInOrCustomTool = false;
-      // Guard against buffered readline lines firing after rl.close()
-      let broken = false;
+
+      // Whether the CLI's own "result" message (success or error) was ever
+      // processed. Used after readline closes to tell a legitimate
+      // completion (or an already-handled break-early) apart from readline
+      // closing because the subprocess was terminated from outside this
+      // turn's lifecycle -- which must never be reported as a "done".
+      let sawResultMessage = false;
 
       // Set up readline for line-by-line NDJSON parsing
       const rl = createInterface({
@@ -205,9 +263,20 @@ export function streamViaCli(
       });
 
       // Handle subprocess close -- surface crashes with stderr and exit code
-      proc.on("close", (code: number | null, _signal: string | null) => {
+      proc.on("close", (code: number | null, signal: string | null) => {
         clearTimeout(inactivityTimer);
         if (broken) return; // Break-early kill, expected
+        if (signal !== null) {
+          // Terminated by a signal outside our own intentional break-early
+          // path -- e.g. killAllProcesses() during session_shutdown/reload,
+          // or an external kill. Must surface as an aborted error, never
+          // silently fall through to a fabricated "done".
+          endStreamWithError(
+            `Claude CLI subprocess was terminated by signal ${signal} before completing the request`,
+            "aborted",
+          );
+          return;
+        }
         if (code !== 0 && code !== null) {
           const stderr = getStderr();
           const message = stderr
@@ -263,16 +332,36 @@ export function streamViaCli(
           ) {
             broken = true; // Set guard BEFORE rl.close() to prevent buffered lines
             clearTimeout(inactivityTimer);
+            // The subprocess is killed before Claude CLI can durably persist
+            // this turn to its on-disk session transcript, so the next call
+            // for this pi session must never --resume this CLI session id --
+            // rebuild full context into a fresh one instead.
+            invalidateContinuation(
+              piSessionId,
+              cliSessionIdForThisTurn,
+              myGeneration,
+            );
             // Pi will execute these tools. Kill subprocess to prevent CLI from executing them.
             forceKillProcess(proc!);
             rl.close();
-            return; // Don't process further -- done event already pushed by event bridge
+            return; // Don't process further -- done event is pushed below, after readline closes
           }
         } else if (msg.type === "control_request") {
           handleControlRequest(msg, proc!.stdin!);
         } else if (msg.type === "result") {
+          sawResultMessage = true;
           if (msg.subtype === "error") {
             endStreamWithError(msg.error ?? "Unknown error from Claude CLI");
+          } else {
+            // Durably completed: safe to --resume from next time. Prefer
+            // the CLI's own reported session_id -- if it ever diverges from
+            // what we requested, that's the id actually safe to resume.
+            markContinuationDurable(
+              piSessionId,
+              msg.session_id ?? cliSessionIdForThisTurn,
+              context.messages,
+              myGeneration,
+            );
           }
           // For both success and error: clean up the subprocess
           clearTimeout(inactivityTimer);
@@ -289,6 +378,18 @@ export function streamViaCli(
       // Push done event after readline closes (async). Pushing synchronously
       // inside handleMessageStop prevents pi from executing tools.
       // Guard with streamEnded to avoid pushing done after an error was already pushed.
+      if (!streamEnded && !broken && !sawResultMessage) {
+        // Readline closed without an intentional break-early and without
+        // the CLI ever reporting its own "result" -- the subprocess was
+        // terminated from outside this turn's lifecycle (e.g. a signal race
+        // with the proc "close" handler above, or a close it triggered
+        // without emitting any result at all). Never fabricate a successful
+        // "done" out of whatever partial content happened to be buffered.
+        endStreamWithError(
+          "Claude CLI subprocess closed before completing the request",
+          "aborted",
+        );
+      }
       if (!streamEnded) {
         const output = bridge.getOutput();
 
@@ -317,18 +418,51 @@ export function streamViaCli(
         stream.end();
       }
     } catch (err: any) {
-      stream.push({
-        type: "error",
-        reason: "error",
-        error: err.message ?? "Unexpected error in streamViaCli",
-      } as any);
+      // The stream may already have a terminal event (e.g. an abort that
+      // raced with a later synchronous throw) -- never push a second one.
+      if (streamEnded) {
+        console.error("[pi-claude-cli] Error after stream already ended:", err);
+        return;
+      }
+      streamEnded = true;
+      invalidateContinuation(
+        piSessionId,
+        cliSessionIdForThisTurn,
+        myGeneration,
+      );
+      // Setup can fail before the event bridge exists (e.g. buildPrompt or
+      // spawnClaude throwing synchronously), so this fallback AssistantMessage
+      // is built from scratch rather than via bridge.getOutput().
+      const errorMessage: AssistantMessage = {
+        role: "assistant",
+        content: [],
+        api: "pi-claude-cli",
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "error",
+        errorMessage: err?.message ?? "Unexpected error in streamViaCli",
+        timestamp: Date.now(),
+      };
+      stream.push({ type: "error", reason: "error", error: errorMessage });
       stream.end();
     } finally {
       // Clean up abort listener
       if (options?.signal && abortHandler) {
         options.signal.removeEventListener("abort", abortHandler);
       }
-      cleanupSystemPromptFile();
+      // Each temp file pair is owned by this request alone (unique paths
+      // per call), so cleaning up by the exact path here can never touch
+      // another concurrently in-flight request's files.
+      cleanupSystemPromptFile(systemPromptFilePath);
+      cleanupMcpConfigFiles(options?.mcpConfigPath);
     }
   })();
 

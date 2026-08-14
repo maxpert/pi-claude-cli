@@ -23,11 +23,17 @@ vi.mock("node:child_process", () => ({
   execSync: vi.fn(),
 }));
 
+// Mock the tree-kill primitive so forceKillProcess tests can assert on it
+// without touching any real OS process group. Its own real behavior is
+// covered by tests/process-tree.test.ts.
+vi.mock("../src/process-tree.js", () => ({
+  killProcessGroup: vi.fn(),
+}));
+
 import spawn from "cross-spawn";
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { killProcessGroup } from "../src/process-tree";
 import {
   spawnClaude,
   writeUserMessage,
@@ -42,9 +48,32 @@ import {
 } from "../src/process-manager";
 
 describe("spawnClaude", () => {
+  const writtenSystemPromptFiles: string[] = [];
+
   beforeEach(() => {
     vi.clearAllMocks();
+    writtenSystemPromptFiles.length = 0;
   });
+
+  afterEach(() => {
+    // Tests in this block write real temp files (node:fs is not mocked here
+    // so --append-system-prompt gets a real path the CLI could read) — clean
+    // up anything created so runs don't leak files into the OS temp dir.
+    for (const file of writtenSystemPromptFiles) {
+      cleanupSystemPromptFile(file);
+    }
+  });
+
+  /** Spawns and tracks the system prompt file (if any) for afterEach cleanup. */
+  function spawnAndTrack(
+    ...args: Parameters<typeof spawnClaude>
+  ): ReturnType<typeof spawnClaude> {
+    const result = spawnClaude(...args);
+    if (result.systemPromptFilePath) {
+      writtenSystemPromptFiles.push(result.systemPromptFilePath);
+    }
+    return result;
+  }
 
   it("spawns claude with all required CLI flags", () => {
     spawnClaude("claude-sonnet-4-5-20250929");
@@ -92,7 +121,7 @@ describe("spawnClaude", () => {
   });
 
   it("writes system prompt to temp file and passes path via --append-system-prompt", () => {
-    spawnClaude("claude-sonnet-4-5-20250929", "You are a helpful assistant.");
+    spawnAndTrack("claude-sonnet-4-5-20250929", "You are a helpful assistant.");
     const args = (spawn as any).mock.calls[0][1] as string[];
 
     expect(args).toContain("--append-system-prompt");
@@ -100,24 +129,47 @@ describe("spawnClaude", () => {
     expect(args[idx + 1]).toContain("pi-claude-cli-sysprompt-");
   });
 
-  it("temp file contains the system prompt text", () => {
-    spawnClaude("claude-sonnet-4-5-20250929", "You are a helpful assistant.");
-    const tmpFile = join(
-      tmpdir(),
-      `pi-claude-cli-sysprompt-${process.pid}.txt`,
+  it("temp file contains the system prompt text, at the path returned to the caller", () => {
+    const { systemPromptFilePath } = spawnAndTrack(
+      "claude-sonnet-4-5-20250929",
+      "You are a helpful assistant.",
     );
-    expect(existsSync(tmpFile)).toBe(true);
-    expect(readFileSync(tmpFile, "utf-8")).toBe("You are a helpful assistant.");
+
+    expect(systemPromptFilePath).toBeDefined();
+    expect(existsSync(systemPromptFilePath!)).toBe(true);
+    expect(readFileSync(systemPromptFilePath!, "utf-8")).toBe(
+      "You are a helpful assistant.",
+    );
   });
 
-  it("does not include --append-system-prompt when no system prompt", () => {
-    spawnClaude("claude-sonnet-4-5-20250929");
+  it("gives each call a unique system prompt file path, even with identical text", () => {
+    const first = spawnAndTrack(
+      "claude-sonnet-4-5-20250929",
+      "Same system prompt.",
+    );
+    const second = spawnAndTrack(
+      "claude-sonnet-4-5-20250929",
+      "Same system prompt.",
+    );
+
+    // Distinct paths mean one in-flight request's subprocess can never read
+    // a system prompt a later, concurrent request overwrote.
+    expect(second.systemPromptFilePath).not.toBe(first.systemPromptFilePath);
+    expect(existsSync(first.systemPromptFilePath!)).toBe(true);
+    expect(existsSync(second.systemPromptFilePath!)).toBe(true);
+  });
+
+  it("does not write a temp file or set systemPromptFilePath when no system prompt", () => {
+    const { systemPromptFilePath } = spawnAndTrack(
+      "claude-sonnet-4-5-20250929",
+    );
     const args = (spawn as any).mock.calls[0][1] as string[];
     expect(args).not.toContain("--append-system-prompt");
+    expect(systemPromptFilePath).toBeUndefined();
   });
 
   it("returns the spawned ChildProcess", () => {
-    const proc = spawnClaude("claude-sonnet-4-5-20250929");
+    const { proc } = spawnAndTrack("claude-sonnet-4-5-20250929");
     expect(proc).toBeDefined();
     expect(proc.pid).toBe(12345);
   });
@@ -290,6 +342,43 @@ describe("cleanupProcess", () => {
 
     expect(proc.kill).not.toHaveBeenCalled();
   });
+
+  it("cancels the pending grace-period timer when forceKillProcess runs through another path first", () => {
+    const mockProc: any = {
+      killed: false,
+      exitCode: null,
+      kill: vi.fn(() => {
+        mockProc.killed = true;
+      }),
+    };
+
+    cleanupProcess(mockProc as ChildProcess);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    // Simulates abort/timeout/break-early winning the race and killing the
+    // process before the 500ms grace period elapses.
+    forceKillProcess(mockProc as ChildProcess);
+
+    // The now-redundant grace timer must be cancelled, not left pending --
+    // an uncancellable timer would hold the event loop open and could still
+    // fire later against a process a different path already handled.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("scheduling a new cleanupProcess call for the same process replaces, not duplicates, its pending timer", () => {
+    const mockProc: any = {
+      killed: false,
+      exitCode: null,
+      kill: vi.fn(() => {
+        mockProc.killed = true;
+      }),
+    };
+
+    cleanupProcess(mockProc as ChildProcess);
+    cleanupProcess(mockProc as ChildProcess);
+
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 describe("captureStderr", () => {
@@ -313,6 +402,40 @@ describe("captureStderr", () => {
 
     const getStderr = captureStderr(proc);
     expect(getStderr()).toBe("");
+  });
+
+  it("bounds unbounded stderr output instead of growing forever", () => {
+    const EventEmitter = require("node:events");
+    const stderr = new EventEmitter();
+    const proc = { stderr } as unknown as ChildProcess;
+
+    const getStderr = captureStderr(proc);
+
+    // A misbehaving/looping subprocess writing far more than the cap.
+    for (let i = 0; i < 200; i++) {
+      stderr.emit("data", Buffer.from("x".repeat(1024)));
+    }
+
+    const result = getStderr();
+    expect(result.length).toBeLessThan(200 * 1024);
+    expect(result).toContain("truncated");
+  });
+
+  it("keeps the most recent stderr output when bounding", () => {
+    const EventEmitter = require("node:events");
+    const stderr = new EventEmitter();
+    const proc = { stderr } as unknown as ChildProcess;
+
+    const getStderr = captureStderr(proc);
+
+    // 50 * 2KB = 100KB, well over the 64KB cap, so early chunks fall off.
+    for (let i = 0; i < 50; i++) {
+      stderr.emit("data", Buffer.from(`chunk-${i}-` + "x".repeat(2000) + "\n"));
+    }
+
+    const result = getStderr();
+    expect(result).toContain("chunk-49-");
+    expect(result).not.toContain("chunk-0-");
   });
 });
 
@@ -427,6 +550,10 @@ describe("mcp-config flag", () => {
 });
 
 describe("forceKillProcess", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   it("calls proc.kill('SIGKILL') on live process", () => {
     const proc = {
       killed: false,
@@ -461,6 +588,44 @@ describe("forceKillProcess", () => {
     forceKillProcess(proc);
 
     expect(proc.kill).not.toHaveBeenCalled();
+  });
+
+  it("also kills the process's tree (e.g. an MCP server grandchild) when it has a pid", () => {
+    const proc = {
+      pid: 5555,
+      killed: false,
+      exitCode: null,
+      kill: vi.fn(),
+    } as unknown as ChildProcess;
+
+    forceKillProcess(proc);
+
+    expect(killProcessGroup).toHaveBeenCalledWith(5555, "SIGKILL");
+    expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("does not attempt a tree kill when the process has no pid", () => {
+    const proc = {
+      killed: false,
+      exitCode: null,
+      kill: vi.fn(),
+    } as unknown as ChildProcess;
+
+    forceKillProcess(proc);
+
+    expect(killProcessGroup).not.toHaveBeenCalled();
+  });
+});
+
+describe("spawnClaude — process group", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("spawns detached on non-Windows platforms so a later tree-kill can reach descendant processes", () => {
+    spawnClaude("claude-sonnet-4-5-20250929");
+    const options = (spawn as any).mock.calls[0][2];
+    expect(options.detached).toBe(process.platform !== "win32");
   });
 });
 
@@ -599,21 +764,58 @@ describe("resume session flag", () => {
 });
 
 describe("cleanupSystemPromptFile", () => {
-  const tmpFile = join(tmpdir(), `pi-claude-cli-sysprompt-${process.pid}.txt`);
+  it("deletes the temp file at the given path when it exists", () => {
+    const { systemPromptFilePath } = spawnClaude(
+      "claude-sonnet-4-5-20250929",
+      "test prompt",
+    );
+    expect(existsSync(systemPromptFilePath!)).toBe(true);
 
-  it("deletes the temp file when it exists", () => {
-    // Create the file by spawning with a system prompt
-    spawnClaude("claude-sonnet-4-5-20250929", "test prompt");
-    expect(existsSync(tmpFile)).toBe(true);
-
-    cleanupSystemPromptFile();
-    expect(existsSync(tmpFile)).toBe(false);
+    cleanupSystemPromptFile(systemPromptFilePath);
+    expect(existsSync(systemPromptFilePath!)).toBe(false);
   });
 
-  it("does not throw when file does not exist", () => {
-    // Ensure file doesn't exist
-    cleanupSystemPromptFile();
-    // Call again — should not throw
+  it("does not throw when the given path does not exist", () => {
+    expect(() =>
+      cleanupSystemPromptFile("/tmp/does-not-exist-sysprompt.txt"),
+    ).not.toThrow();
+  });
+
+  it("does not throw when called with no argument and nothing pending", () => {
     expect(() => cleanupSystemPromptFile()).not.toThrow();
+  });
+
+  describe("concurrency safety", () => {
+    it("cleaning up one request's file never deletes a concurrently in-flight request's file", () => {
+      const requestA = spawnClaude("claude-sonnet-4-5-20250929", "prompt A");
+      const requestB = spawnClaude("claude-sonnet-4-5-20250929", "prompt B");
+
+      expect(requestA.systemPromptFilePath).not.toBe(
+        requestB.systemPromptFilePath,
+      );
+
+      // Request A finishes and cleans up its own file only.
+      cleanupSystemPromptFile(requestA.systemPromptFilePath);
+
+      expect(existsSync(requestA.systemPromptFilePath!)).toBe(false);
+      expect(existsSync(requestB.systemPromptFilePath!)).toBe(true);
+      expect(readFileSync(requestB.systemPromptFilePath!, "utf-8")).toBe(
+        "prompt B",
+      );
+
+      // Request B can still clean up afterwards.
+      cleanupSystemPromptFile(requestB.systemPromptFilePath);
+      expect(existsSync(requestB.systemPromptFilePath!)).toBe(false);
+    });
+
+    it("sweeps every file still pending when called with no argument (process-exit fallback)", () => {
+      const requestA = spawnClaude("claude-sonnet-4-5-20250929", "prompt A");
+      const requestB = spawnClaude("claude-sonnet-4-5-20250929", "prompt B");
+
+      cleanupSystemPromptFile();
+
+      expect(existsSync(requestA.systemPromptFilePath!)).toBe(false);
+      expect(existsSync(requestB.systemPromptFilePath!)).toBe(false);
+    });
   });
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { mapThinkingEffort, isOpusModel } from "../src/thinking-config";
-import type { ThinkingBudgets } from "@mariozechner/pi-ai";
+import type { ThinkingBudgets } from "@earendil-works/pi-ai";
 
 describe("isOpusModel", () => {
   it("returns true for claude-opus-4-6-20260301", () => {
@@ -57,6 +57,10 @@ describe("mapThinkingEffort", () => {
     it("maps xhigh to high (downgrade for non-Opus)", () => {
       expect(mapThinkingEffort("xhigh", model, undefined)).toBe("high");
     });
+
+    it("maps max to high (downgrade for non-Opus)", () => {
+      expect(mapThinkingEffort("max", model, undefined)).toBe("high");
+    });
   });
 
   describe("Opus model mapping (elevated)", () => {
@@ -80,6 +84,10 @@ describe("mapThinkingEffort", () => {
 
     it("maps xhigh to max", () => {
       expect(mapThinkingEffort("xhigh", model, undefined)).toBe("max");
+    });
+
+    it("maps max to max", () => {
+      expect(mapThinkingEffort("max", model, undefined)).toBe("max");
     });
   });
 
