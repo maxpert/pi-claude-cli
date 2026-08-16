@@ -4,8 +4,8 @@ milestone: v1.0
 milestone_name: milestone
 status: completed
 stopped_at: Completed 06-02-PLAN.md
-last_updated: "2026-03-15T16:16:49.864Z"
-last_activity: 2026-03-15 -- Completed plan 06-02 (CI/CD workflows)
+last_updated: "2026-08-16T00:00:00Z"
+last_activity: 2026-08-16 -- Post-milestone maintenance on branch pi-0.84-migration-and-lifecycle-hardening (see Post-milestone work below)
 progress:
   total_phases: 6
   completed_phases: 6
@@ -27,10 +27,36 @@ See: .planning/PROJECT.md (updated 2026-03-13)
 
 Phase: 6 of 6 (Testing and Release Pipeline)
 Plan: 2 of 2 in current phase
-Status: Complete
-Last activity: 2026-03-15 -- Completed plan 06-02 (CI/CD workflows)
+Status: Complete — the 13-plan milestone is done. **Work has continued past it; see below.**
+Last planned activity: 2026-03-15 -- Completed plan 06-02 (CI/CD workflows)
 
 Progress: [##########] 100% (13/13 plans complete)
+
+## Post-milestone work — not part of any plan (updated 2026-08-16)
+
+**Two commits sit on branch `pi-0.84-migration-and-lifecycle-hardening`, ahead of
+`main` (`e0c9a12`, v0.3.1). Neither is pushed: `origin` is upstream
+`rchern/pi-claude-cli`, not a fork.** This block exists because the frontmatter above
+described a project that had not been touched since March, which was false — and the
+header block is the one part every reader starts at.
+
+| Commit | What |
+|---|---|
+| `9a36337` | pi 0.84 package migration (`@mariozechner/*` → `@earendil-works/*`, pinned 0.84.1) plus session/process lifecycle hardening |
+| `71f540b` | Adaptive inactivity window for Claude-managed internal tools |
+
+Suite is **397/397 across 13 files**; typecheck, ESLint, and Prettier clean at `71f540b`.
+
+Two defects found and fixed in this window, each with its own record under `debug/`:
+
+- [debug/session-id-collision.md](debug/session-id-collision.md) — new CLI sessions reused
+  pi's session id, so the CLI rejected the turn outright with *"Session ID ... is already
+  in use"*. Fixed in `9a36337`.
+- [debug/internal-tool-timeout.md](debug/internal-tool-timeout.md) — the 180s inactivity
+  timer killed the subprocess while the CLI was legitimately executing an internal tool
+  (`Task`/`Agent`/`Skill`/`ToolSearch`/user MCP). Fixed in `71f540b`. **That record had
+  claimed `resolved` for months with no fix in the tree**; it is now corrected in place
+  rather than rewritten, with the false `verification:` block struck through.
 
 ## Performance Metrics
 
