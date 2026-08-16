@@ -1262,6 +1262,43 @@ describe("streamViaCli", () => {
   });
 
   describe("inactivity timeout", () => {
+    function writeToolTurn(
+      proc: any,
+      toolName: string,
+      parentToolUseId: string | null = null,
+    ) {
+      const lines = [
+        {
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+          parent_tool_use_id: parentToolUseId,
+        },
+        {
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "tool_use", id: "tool_1", name: toolName },
+          },
+          parent_tool_use_id: parentToolUseId,
+        },
+        {
+          type: "stream_event",
+          event: { type: "message_stop" },
+          parent_tool_use_id: parentToolUseId,
+        },
+      ];
+      for (const line of lines) proc.stdout.write(`${JSON.stringify(line)}\n`);
+    }
+
+    function timeoutErrors(): any[] {
+      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+      return mockStream._events.filter((event: any) => event.type === "error");
+    }
+
     it("kills subprocess and pushes error after 180s of no output", async () => {
       const model = mockModels[0] as any;
       const context = {
@@ -1285,6 +1322,158 @@ describe("streamViaCli", () => {
       expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
 
       // Clean up - end stdout so readline closes
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("keeps the 180s window before an internal tool reaches message_stop", async () => {
+      const model = mockModels[0] as any;
+      streamViaCli(model, {
+        messages: [{ role: "user", content: "Start an internal tool" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+      const lines = [
+        {
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+          parent_tool_use_id: null,
+        },
+        {
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "tool_use", id: "tool_1", name: "Agent" },
+          },
+          parent_tool_use_id: null,
+        },
+      ];
+      for (const line of lines) proc.stdout.write(`${JSON.stringify(line)}\n`);
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(timeoutErrors()).toHaveLength(0);
+      expect(proc.kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(timeoutErrors()).toHaveLength(1);
+      expect(timeoutErrors()[0].error.errorMessage).toContain("180 seconds");
+      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("gives a top-level internal tool 600s of inactivity after message_stop", async () => {
+      const model = mockModels[0] as any;
+      streamViaCli(model, {
+        messages: [{ role: "user", content: "Delegate internally" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+      writeToolTurn(proc, "Agent");
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(timeoutErrors()).toHaveLength(0);
+      expect(proc.kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(419_999);
+      expect(timeoutErrors()).toHaveLength(0);
+      expect(proc.kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(timeoutErrors()).toHaveLength(1);
+      expect(timeoutErrors()[0].error.errorMessage).toContain("600 seconds");
+      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("restores the 180s window at the next top-level message_start", async () => {
+      const model = mockModels[0] as any;
+      streamViaCli(model, {
+        messages: [{ role: "user", content: "Delegate then continue" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+      writeToolTurn(proc, "Task");
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(timeoutErrors()).toHaveLength(0);
+
+      proc.stdout.write(
+        `${JSON.stringify({
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 20, output_tokens: 0 } },
+          },
+          parent_tool_use_id: null,
+        })}\n`,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(timeoutErrors()).toHaveLength(0);
+      expect(proc.kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(timeoutErrors()).toHaveLength(1);
+      expect(timeoutErrors()[0].error.errorMessage).toContain("180 seconds");
+      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("keeps pi-known top-level tools on the immediate break-early path", async () => {
+      const model = mockModels[0] as any;
+      streamViaCli(model, {
+        messages: [{ role: "user", content: "Read a file" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+      writeToolTurn(proc, "Read");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(timeoutErrors()).toHaveLength(0);
+
+      proc.stdout.end();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    it("does not widen the timer for nested internal-tool events alone", async () => {
+      const model = mockModels[0] as any;
+      streamViaCli(model, {
+        messages: [{ role: "user", content: "Observe nested events" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const proc = (spawn as any).mock.results[0].value;
+      writeToolTurn(proc, "Agent", "parent_tool_1");
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(timeoutErrors()).toHaveLength(0);
+      expect(proc.kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(timeoutErrors()).toHaveLength(1);
+      expect(timeoutErrors()[0].error.errorMessage).toContain("180 seconds");
+      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+
       proc.stdout.end();
       await vi.advanceTimersByTimeAsync(100);
     });

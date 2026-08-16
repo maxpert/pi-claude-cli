@@ -57,6 +57,15 @@ import {
 /** Inactivity timeout: kill subprocess if no stdout for 180 seconds (3 minutes). */
 const INACTIVITY_TIMEOUT_MS = 180_000;
 
+/**
+ * Extended inactivity timeout used only while a top-level internal Claude
+ * Code tool (Task, Agent, Skill, ToolSearch, etc. -- anything
+ * !isPiKnownClaudeTool) is executing between that turn's message_stop and
+ * the next top-level message_start. These tools run inside the CLI process
+ * itself and can legitimately produce no stdout for several minutes.
+ */
+const INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS = 600_000;
+
 /** Extended stream options: pi's SimpleStreamOptions plus optional cwd and mcpConfigPath */
 type StreamViaCLiOptions = SimpleStreamOptions & {
   cwd?: string;
@@ -207,17 +216,23 @@ export function streamViaCli(
         stream.end();
       }
 
-      // Inactivity timeout: kill subprocess if no stdout for INACTIVITY_TIMEOUT_MS
+      // Inactivity timeout: kill subprocess if no stdout for activeTimeoutMs.
+      // Starts (and is restored, at each top-level message_start) at
+      // INACTIVITY_TIMEOUT_MS (180s). Widened to
+      // INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS (600s) only while a top-level
+      // internal Claude Code tool is executing -- see the top-level-turn
+      // tracking flags below.
       let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+      let activeTimeoutMs = INACTIVITY_TIMEOUT_MS;
 
       function resetInactivityTimer() {
         if (inactivityTimer !== undefined) clearTimeout(inactivityTimer);
         inactivityTimer = setTimeout(() => {
           forceKillProcess(proc!);
           endStreamWithError(
-            `Claude CLI subprocess timed out: no output for ${INACTIVITY_TIMEOUT_MS / 1000} seconds`,
+            `Claude CLI subprocess timed out: no output for ${activeTimeoutMs / 1000} seconds`,
           );
-        }, INACTIVITY_TIMEOUT_MS);
+        }, activeTimeoutMs);
       }
 
       // Set up abort signal handler -- uses SIGKILL for immediate force-kill,
@@ -240,6 +255,15 @@ export function streamViaCli(
 
       // Track tool_use blocks for break-early decision at message_stop
       let sawBuiltInOrCustomTool = false;
+
+      // Track internal Claude Code tool_use blocks (Task, Agent, Skill,
+      // ToolSearch, etc. -- anything !isPiKnownClaudeTool) seen in the
+      // current top-level turn. These tools execute inside the CLI process
+      // itself between message_stop and the next message_start, and can
+      // legitimately produce no stdout for minutes -- see
+      // INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS below. Reset at every top-level
+      // message_start alongside sawBuiltInOrCustomTool.
+      let sawInternalTool = false;
 
       // Whether the CLI's own "result" message (success or error) was ever
       // processed. Used after readline closes to tell a legitimate
@@ -309,6 +333,17 @@ export function streamViaCli(
             bridge.handleEvent(msg.event);
           }
 
+          // Start of a new top-level model turn: restore the normal 180s
+          // inactivity window and reset the per-turn tool-tracking flags.
+          // Nested message_start events (sub-agent turns, parent_tool_use_id
+          // set) must never affect top-level timeout state, hence isTopLevel.
+          if (isTopLevel && msg.event.type === "message_start") {
+            sawBuiltInOrCustomTool = false;
+            sawInternalTool = false;
+            activeTimeoutMs = INACTIVITY_TIMEOUT_MS;
+            resetInactivityTimer();
+          }
+
           // Track tool_use blocks for break-early decision (top-level only)
           if (
             isTopLevel &&
@@ -320,6 +355,11 @@ export function streamViaCli(
               // Built-in tool (Read/Write/etc.) OR custom MCP tool (mcp__custom-tools__*)
               // Internal Claude Code tools (ToolSearch, Task, etc.) are excluded
               sawBuiltInOrCustomTool = true;
+            } else if (toolName) {
+              // Internal Claude Code tool (Task, Agent, Skill, ToolSearch,
+              // etc.) -- executes inside the CLI process itself, not
+              // through pi. See INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS.
+              sawInternalTool = true;
             }
           }
 
@@ -345,6 +385,22 @@ export function streamViaCli(
             forceKillProcess(proc!);
             rl.close();
             return; // Don't process further -- done event is pushed below, after readline closes
+          }
+
+          // Internal-only top-level message_stop: no pi-known tool was seen
+          // (so break-early above did not fire) but at least one internal
+          // Claude Code tool was. The CLI now executes it in-process with no
+          // stdout until the next top-level message_start -- widen the
+          // inactivity window to INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS so a
+          // healthy multi-minute internal run isn't killed as "stuck".
+          if (
+            isTopLevel &&
+            msg.event.type === "message_stop" &&
+            !sawBuiltInOrCustomTool &&
+            sawInternalTool
+          ) {
+            activeTimeoutMs = INTERNAL_TOOL_INACTIVITY_TIMEOUT_MS;
+            resetInactivityTimer();
           }
         } else if (msg.type === "control_request") {
           handleControlRequest(msg, proc!.stdin!);
